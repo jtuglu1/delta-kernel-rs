@@ -1572,14 +1572,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_publish() {
+    async fn publish_retries_after_cleanup_of_an_already_published_staged_commit() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let staged_dir = tmp_dir.path().join("_delta_log/_staged_commits");
-        let versions = [10u64, 11, 12];
-
-        // ===== GIVEN =====
-        // Create catalog commits
+        let versions = [1u64, 2, 3];
         let catalog_commits: Vec<CatalogCommit> = versions
             .into_iter()
             .map(|v| {
@@ -1591,35 +1588,40 @@ mod tests {
             })
             .collect();
 
-        // Write staged commit files to disk
+        let staged_path = |v| staged_commit_url(&table_root, v).to_file_path().unwrap();
+        let published_path = |v| published_commit_url(&table_root, v).to_file_path().unwrap();
         fs::create_dir_all(&staged_dir).unwrap();
-        for commit in &catalog_commits {
-            let path = commit.location().to_file_path().unwrap();
-            fs::write(&path, format!("version: {}", commit.version())).unwrap();
+        fs::write(published_path(0), "version: 0").unwrap();
+        // Fault injection: the staged file for v2 is temporarily unavailable.
+        for v in [1, 3] {
+            fs::write(staged_path(v), format!("version: {v}")).unwrap();
         }
 
-        // Write 10.json file to disk (should be skipped, not error)
-        let existing_published = published_commit_url(&table_root, 10)
-            .to_file_path()
-            .unwrap();
-        fs::create_dir_all(existing_published.parent().unwrap()).unwrap();
-        fs::write(&existing_published, "version: 10").unwrap();
-
-        // ===== WHEN =====
-        let publish_metadata = PublishMetadata::try_new(12, catalog_commits).unwrap();
+        let publish_metadata = || PublishMetadata::try_new(3, catalog_commits.clone()).unwrap();
         let committer = UCCommitter::new(
             Arc::new(MockCatalogClient::default()),
             "testUcTableId",
             TableIdentifier::new("test_catalog", "test_schema", "test_table"),
         );
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
-        committer.publish(&engine, publish_metadata).unwrap();
+        assert!(matches!(
+            committer.publish(&engine, publish_metadata()),
+            Err(DeltaError::FileNotFound(_))
+        ));
+        assert!(published_path(1).exists());
+        assert!(!published_path(2).exists());
+        assert!(!published_path(3).exists());
 
-        // ===== THEN =====
+        // Cleanup after checkpointing v1 may remove its staged file, but retains 1.json.
+        fs::remove_file(staged_path(1)).unwrap();
+        fs::write(staged_path(2), "version: 2").unwrap();
+        committer.publish(&engine, publish_metadata()).unwrap();
+
         for v in versions {
-            let path = published_commit_url(&table_root, v).to_file_path().unwrap();
-            assert!(path.exists());
-            assert_eq!(fs::read_to_string(&path).unwrap(), format!("version: {v}"));
+            assert_eq!(
+                fs::read_to_string(published_path(v)).unwrap(),
+                format!("version: {v}")
+            );
         }
     }
 }

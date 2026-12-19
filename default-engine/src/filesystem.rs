@@ -168,7 +168,19 @@ async fn copy_atomic_impl(
     // Read source file then write atomically with PutMode::Create. Note that a GET/PUT is not
     // necessarily atomic, but since the source file is immutable, we aren't exposed to the
     // possibility of source file changing while we do the PUT.
-    let data = store.get(&src_path).await?.bytes().await?;
+    let source = async { store.get(&src_path).await?.bytes().await }.await;
+    let data = match source {
+        Ok(data) => data,
+        Err(source_err @ object_store::Error::NotFound { .. }) => {
+            // A publish retry may outlive the staged copy, but must not replace the destination.
+            return match store.head(&dest_path).await {
+                Ok(_) => Err(KernelError::FileAlreadyExists(dest_path.into())),
+                Err(object_store::Error::NotFound { .. }) => Err(source_err.into()),
+                Err(err) => Err(err.into()),
+            };
+        }
+        Err(err) => return Err(err.into()),
+    };
     store
         .put_opts(&dest_path, data.into(), PutMode::Create.into())
         .await
@@ -760,10 +772,16 @@ mod tests {
             Err(KernelError::FileAlreadyExists(_))
         ));
 
-        // copy from non-existing fails
         let missing_url = Url::from_file_path(tmp.path().join("missing.txt")).unwrap();
+        assert!(matches!(
+            handler.copy_atomic(&missing_url, &dest_url),
+            Err(KernelError::FileAlreadyExists(_))
+        ));
         let new_dest_url = Url::from_file_path(tmp.path().join("new_dest.txt")).unwrap();
-        assert!(handler.copy_atomic(&missing_url, &new_dest_url).is_err());
+        assert!(matches!(
+            handler.copy_atomic(&missing_url, &new_dest_url),
+            Err(KernelError::FileNotFound(_))
+        ));
     }
 
     #[tokio::test]
