@@ -14,6 +14,7 @@ automatically.
 
 | Task | Read |
 |---|---|
+| Continuing the Specular correctness investigation | `verification/specular/FINDINGS.md` |
 | Any change under `ffi/` | `ffi/AGENTS.md` |
 | Any change under `.github/` | `.github/CLAUDE.md` |
 | Writing or updating a PR description | `.github/PULL_REQUEST_TEMPLATE.md` |
