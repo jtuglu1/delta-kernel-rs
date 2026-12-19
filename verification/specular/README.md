@@ -21,6 +21,21 @@ cargo test -p delta-kernel-unity-catalog --all-features publish_retries_after_cl
 `PublishRetry.tla` models publication and cleanup. `publish-retry.cfg` passes 80 distinct
 states; `publish-retry-source-first.cfg` reproduces the old behavior and must exit 12.
 
+## Publication order at the batch boundary
+
+A batch can be contiguous internally and still start after a gap. To enforce the
+[publication order rule][publishing], Unity Catalog checks the first commit's published
+predecessor before copying. If cleanup removed the predecessor, publication may continue only
+if the first commit is already published. The regression verifies both rejection before any
+copy and successful retry after cleanup. This check adds one storage HEAD to the usual path.
+
+```bash
+cargo test -p delta-kernel-unity-catalog --all-features publish_requires_a_predecessor_for_the_first_new_commit
+```
+
+`publish-retry-prefix.cfg` passes 8 states; `publish-retry-prefix-unchecked.cfg` reproduces the
+missing-predecessor counterexample and must exit 12.
+
 ## Run the models
 
 With a [Specular](https://github.com/specular-org/Specular) checkout and its TLC jars installed,
@@ -40,3 +55,4 @@ cp verification/specular/*.{tla,cfg} "$out/"
 ```
 
 [cleanup]: https://github.com/delta-io/delta/blob/813d5e0feb857aa2f40960d18440ef54ed0cf34e/PROTOCOL.md#metadata-cleanup
+[publishing]: https://github.com/delta-io/delta/blob/813d5e0feb857aa2f40960d18440ef54ed0cf34e/PROTOCOL.md#publishing-commits

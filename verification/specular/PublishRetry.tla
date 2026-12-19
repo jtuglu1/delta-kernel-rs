@@ -48,4 +48,28 @@ RetryCanFinish == UnpublishedSourcesReady => \A v \in Ratified : CopyCanProceed(
 
 \* Negative control: the old copy read the staged source before checking for an existing target.
 OldRetryCanFinish == UnpublishedSourcesReady => Ratified \subseteq readable
+
+\* The first version in this request is 2. Version 1 may be absent because the
+\* publication prefix has a gap, or because 2 is published and cleanup removed 1.
+PrefixInit == /\ published \in 0..2
+              /\ readable \in SUBSET {1}
+              /\ 1 \in readable => published >= 1
+              /\ published = 1 => 1 \in readable
+              /\ cursor = 2
+              /\ phase = "running"
+
+PredecessorPresent == 1 \in readable
+FirstAlreadyPublished == published = 2
+
+TryPrefix(allowed) ==
+    /\ phase = "running"
+    /\ phase' = IF allowed THEN "complete" ELSE "failed"
+    /\ UNCHANGED <<published, readable, cursor>>
+
+PrefixDone == phase # "running" /\ UNCHANGED <<published, readable, cursor, phase>>
+PrefixNext == TryPrefix(PredecessorPresent \/ FirstAlreadyPublished) \/ PrefixDone
+OldPrefixNext == TryPrefix(TRUE) \/ PrefixDone
+
+NoNewPublishAcrossGap == (phase = "complete" /\ ~FirstAlreadyPublished) => PredecessorPresent
+CleanupDoesNotBlock == FirstAlreadyPublished => phase # "failed"
 =============================================================================

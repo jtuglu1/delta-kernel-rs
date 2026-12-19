@@ -393,14 +393,34 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
     }
 
     fn publish(&self, engine: &dyn Engine, publish_metadata: PublishMetadata) -> KernelResult<()> {
-        if publish_metadata.commits_to_publish().is_empty() {
+        let commits = publish_metadata.commits_to_publish();
+        let Some(first) = commits.first() else {
             return Ok(());
+        };
+        let storage = engine.storage_handler();
+        if let Some(previous) = first.version().checked_sub(1) {
+            let predecessor = first
+                .published_location()
+                .join(&format!("{previous:020}.json"))?;
+            match storage.head(&predecessor) {
+                Ok(_) => (),
+                Err(err @ DeltaError::FileNotFound(_)) => {
+                    // Cleanup can remove the predecessor only if the first version is already
+                    // published and covered by a checkpoint.
+                    match storage.head(first.published_location()) {
+                        Ok(_) => (),
+                        Err(DeltaError::FileNotFound(_)) => return Err(err),
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
 
-        for catalog_commit in publish_metadata.commits_to_publish() {
+        for catalog_commit in commits {
             let src = catalog_commit.location();
             let dest = catalog_commit.published_location();
-            match engine.storage_handler().copy_atomic(src, dest) {
+            match storage.copy_atomic(src, dest) {
                 Ok(_) => (),
                 Err(DeltaError::FileAlreadyExists(_)) => (),
                 Err(e) => return Err(e),
@@ -799,6 +819,14 @@ mod tests {
             .unwrap();
         let committer = UCCommitter::new(client.clone(), "test-table-id", table);
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+        let created = commit_with_style(
+            &committer,
+            &engine,
+            style,
+            catalog_managed_commit_metadata(table_root.clone(), 0),
+        )
+        .unwrap();
+        assert!(matches!(created, CommitResponse::Committed { .. }));
         let mut ratified_paths = Vec::new();
         for version in 1..=3 {
             let result = commit_with_style(
@@ -1569,6 +1597,55 @@ mod tests {
         table_root
             .join(&format!("_delta_log/{version:020}.json"))
             .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::unpublished_first_commit(false)]
+    #[case::published_first_commit_after_cleanup(true)]
+    #[tokio::test]
+    async fn publish_requires_a_predecessor_for_the_first_new_commit(
+        #[case] first_published: bool,
+    ) {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
+        let commits: Vec<_> = (2..=3)
+            .map(|v| {
+                CatalogCommit::new_unchecked(
+                    v,
+                    staged_commit_url(&table_root, v),
+                    published_commit_url(&table_root, v),
+                )
+            })
+            .collect();
+        let staged_path = |v| staged_commit_url(&table_root, v).to_file_path().unwrap();
+        let published_path = |v| published_commit_url(&table_root, v).to_file_path().unwrap();
+        if first_published {
+            // Cleanup retained the JSON at the checkpoint and removed its predecessor and source.
+            fs::write(published_path(2), "version: 2").unwrap();
+        } else {
+            fs::write(published_path(0), "version: 0").unwrap();
+            fs::write(staged_path(2), "version: 2").unwrap();
+        }
+        fs::write(staged_path(3), "version: 3").unwrap();
+        let committer = UCCommitter::new(
+            Arc::new(MockCatalogClient::default()),
+            "testUcTableId",
+            TableIdentifier::new("test_catalog", "test_schema", "test_table"),
+        );
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+        let result = committer.publish(&engine, PublishMetadata::try_new(3, commits).unwrap());
+
+        if first_published {
+            result.unwrap();
+            assert_eq!(fs::read_to_string(published_path(3)).unwrap(), "version: 3");
+        } else {
+            assert!(
+                matches!(result, Err(DeltaError::FileNotFound(path)) if path.ends_with("00000000000000000001.json"))
+            );
+            assert!(!published_path(2).exists());
+            assert!(!published_path(3).exists());
+        }
     }
 
     #[tokio::test]
