@@ -1,0 +1,80 @@
+Error: Invariant CoversReachableRange is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ walk = 0
+/\ building = <<>>
+/\ remaining = {[lo |-> 0, hi |-> 0], [lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ selected = <<>>
+/\ hasGap = FALSE
+/\ phase = "greedy"
+/\ choices = ( 0 :> [lo |-> -1, hi |-> -1] @@
+  1 :> [lo |-> -1, hi |-> -1] @@
+  2 :> [lo |-> -1, hi |-> -1] @@
+  3 :> [lo |-> -1, hi |-> -1] )
+/\ start = 0
+/\ files = {[lo |-> 0, hi |-> 0], [lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ required = {}
+
+State 2: <GreedyStep line 60, col 5 to line 77, col 59 of module ReplayCover>
+/\ walk = 0
+/\ building = <<>>
+/\ remaining = {[lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ selected = <<[lo |-> 0, hi |-> 0]>>
+/\ hasGap = FALSE
+/\ phase = "greedy"
+/\ choices = ( 0 :> [lo |-> -1, hi |-> -1] @@
+  1 :> [lo |-> -1, hi |-> -1] @@
+  2 :> [lo |-> -1, hi |-> -1] @@
+  3 :> [lo |-> -1, hi |-> -1] )
+/\ start = 0
+/\ files = {[lo |-> 0, hi |-> 0], [lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ required = {}
+
+State 3: <GreedyStep line 60, col 5 to line 77, col 59 of module ReplayCover>
+/\ walk = 0
+/\ building = <<>>
+/\ remaining = {[lo |-> 1, hi |-> 3]}
+/\ selected = <<[lo |-> 0, hi |-> 1]>>
+/\ hasGap = FALSE
+/\ phase = "greedy"
+/\ choices = ( 0 :> [lo |-> -1, hi |-> -1] @@
+  1 :> [lo |-> -1, hi |-> -1] @@
+  2 :> [lo |-> -1, hi |-> -1] @@
+  3 :> [lo |-> -1, hi |-> -1] )
+/\ start = 0
+/\ files = {[lo |-> 0, hi |-> 0], [lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ required = {}
+
+State 4: <GreedyStep line 60, col 5 to line 77, col 59 of module ReplayCover>
+/\ walk = 0
+/\ building = <<>>
+/\ remaining = {}
+/\ selected = <<[lo |-> 0, hi |-> 1]>>
+/\ hasGap = FALSE
+/\ phase = "greedy"
+/\ choices = ( 0 :> [lo |-> -1, hi |-> -1] @@
+  1 :> [lo |-> -1, hi |-> -1] @@
+  2 :> [lo |-> -1, hi |-> -1] @@
+  3 :> [lo |-> -1, hi |-> -1] )
+/\ start = 0
+/\ files = {[lo |-> 0, hi |-> 0], [lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ required = {}
+
+State 5: <FinishGreedy line 82, col 5 to line 90, col 70 of module ReplayCover>
+/\ walk = 0
+/\ building = <<>>
+/\ remaining = {}
+/\ selected = <<[lo |-> 0, hi |-> 1]>>
+/\ hasGap = FALSE
+/\ phase = "done"
+/\ choices = ( 0 :> [lo |-> -1, hi |-> -1] @@
+  1 :> [lo |-> -1, hi |-> -1] @@
+  2 :> [lo |-> -1, hi |-> -1] @@
+  3 :> [lo |-> -1, hi |-> -1] )
+/\ start = 0
+/\ files = {[lo |-> 0, hi |-> 0], [lo |-> 0, hi |-> 1], [lo |-> 1, hi |-> 3]}
+/\ required = {}
+
+27249 states generated, 27249 distinct states found, 4760 states left on queue.
+The depth of the complete state graph search is 5.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).

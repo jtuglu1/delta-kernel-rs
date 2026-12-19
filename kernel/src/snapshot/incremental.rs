@@ -563,6 +563,7 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::json;
+    use test_utils::log_compaction::write_compaction_from_commits;
     use test_utils::table_builder::TestTableBuilder;
     use test_utils::{LoggingTest, add_commit, delta_path_for_version};
     use url::Url;
@@ -583,7 +584,8 @@ mod tests {
     use crate::parquet::arrow::ArrowWriter;
     use crate::path::LogPathFileType;
     use crate::schema::schema;
-    use crate::snapshot::{CheckpointWriteResult, commit};
+    use crate::snapshot::builder::tests::scan_paths;
+    use crate::snapshot::{CheckpointWriteResult, ChecksumWriteResult, commit};
     use crate::unit_test_utils::{
         Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
         string_array_to_engine_data,
@@ -747,6 +749,218 @@ mod tests {
                 "createdTime": 1587968585495i64
             }
         })
+    }
+
+    #[rstest]
+    #[case::commits(None, None, false)]
+    #[case::stale_crc(None, Some(1), false)]
+    #[case::newer_crc(None, Some(2), false)]
+    #[case::checkpoint_at_one(Some(1), None, false)]
+    #[case::checkpoint_at_two(Some(2), None, false)]
+    #[case::crc_below_checkpoint(Some(2), Some(1), false)]
+    #[case::crc_above_checkpoint(Some(1), Some(2), false)]
+    #[case::crc_at_checkpoint(Some(2), Some(2), false)]
+    #[case::cleaned_checkpoint(Some(2), Some(2), true)]
+    #[case::crc_at_target(None, Some(3), false)]
+    #[case::checkpoint_at_target(Some(3), None, false)]
+    #[case::cleaned_target_checkpoint(Some(3), Some(3), true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn specular_snapshot_build_paths_agree_on_state_changes(
+        #[case] checkpoint_at: Option<u64>,
+        #[case] crc_at: Option<u64>,
+        #[case] cleanup: bool,
+        #[values(false, true)] compactions: bool,
+        #[values(IncrementalReplay::Disabled, IncrementalReplay::Unlimited)]
+        replay: IncrementalReplay,
+        #[values(false, true)] transaction_retention: bool,
+        #[values(false, true)] in_memory_crc: bool,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a history that changes files, schema, properties, domains, and transactions.
+        let ctx = setup_incremental_snapshot_test()?;
+        let mut initial_properties = json!({"specular.phase": "initial"});
+        let mut changed_properties = json!({"specular.phase": "changed"});
+        if transaction_retention {
+            for properties in [&mut initial_properties, &mut changed_properties] {
+                properties["delta.setTransactionRetentionDuration"] = json!("interval 1 day");
+            }
+        }
+        let mut changed_metadata = metadata_action(changed_properties);
+        changed_metadata["metaData"]["schemaString"] = json!(
+            json!({"type": "struct", "fields": [
+                {"name": "id", "type": "integer", "nullable": true, "metadata": {}},
+                {"name": "extra", "type": "string", "nullable": true, "metadata": {}}
+            ]})
+            .to_string()
+        );
+        let mut second_file = add_action("b.parquet");
+        second_file["add"]["size"] = json!(200);
+        let mut third_file = add_action("c.parquet");
+        third_file["add"]["size"] = json!(300);
+        let history = [
+            vec![
+                json!({"commitInfo": {"operation": "CREATE TABLE"}}),
+                json!({"protocol": {"minReaderVersion": 3, "minWriterVersion": 7,
+                    "readerFeatures": [], "writerFeatures": ["domainMetadata"]}}),
+                metadata_action(initial_properties),
+                add_action("a.parquet"),
+                json!({"txn": {"appId": "app", "version": 0, "lastUpdated": i64::MAX}}),
+                json!({"txn": {"appId": "expires", "version": 50, "lastUpdated": i64::MAX}}),
+                json!({"txn": {"appId": "missing-time", "version": 7}}),
+                json!({"domainMetadata": {"domain": "example", "configuration": "initial",
+                    "removed": false}}),
+            ],
+            vec![
+                json!({"commitInfo": {"operation": "WRITE"}}),
+                second_file,
+                json!({"txn": {"appId": "app", "version": 1, "lastUpdated": i64::MAX}}),
+                json!({"txn": {"appId": "expires", "version": 1, "lastUpdated": 0}}),
+                json!({"domainMetadata": {"domain": "example", "configuration": "updated",
+                    "removed": false}}),
+            ],
+            vec![
+                json!({"commitInfo": {"operation": "DELETE"}}),
+                changed_metadata,
+                json!({"remove": {"path": "a.parquet", "size": 100,
+                    "deletionTimestamp": 1000, "dataChange": true,
+                    "extendedFileMetadata": true, "partitionValues": {}}}),
+                json!({"txn": {"appId": "app", "version": 2, "lastUpdated": i64::MAX}}),
+                json!({"domainMetadata": {"domain": "example", "configuration": "",
+                    "removed": true}}),
+            ],
+            vec![
+                json!({"commitInfo": {"operation": "WRITE"}}),
+                third_file,
+                json!({"txn": {"appId": "app", "version": 3, "lastUpdated": i64::MAX}}),
+                json!({"txn": {"appId": "other", "version": 1, "lastUpdated": i64::MAX}}),
+                json!({"domainMetadata": {"domain": "other", "configuration": "latest",
+                    "removed": false}}),
+            ],
+        ];
+        for (version, actions) in history.into_iter().enumerate() {
+            commit(
+                ctx.url.as_str(),
+                ctx.store.as_ref(),
+                version as u64,
+                actions,
+            )
+            .await;
+        }
+        let mut bases = Vec::new();
+        for version in 0..=2 {
+            let mut base = Snapshot::builder_for(ctx.url.as_str())
+                .at_version(version)
+                .build(ctx.engine.as_ref())?;
+            if in_memory_crc {
+                base = base.write_checksum(ctx.engine.as_ref())?.1;
+                ctx.store
+                    .delete(&delta_path_for_version(version, "crc"))
+                    .await?;
+            }
+            bases.push(base);
+        }
+        if let Some(version) = crc_at {
+            let snapshot = Snapshot::builder_for(ctx.url.as_str())
+                .at_version(version)
+                .build(ctx.engine.as_ref())?;
+            assert_eq!(
+                snapshot.write_checksum(ctx.engine.as_ref())?.0,
+                ChecksumWriteResult::Written
+            );
+        }
+        if let Some(version) = checkpoint_at {
+            Snapshot::builder_for(ctx.url.as_str())
+                .at_version(version)
+                .build(ctx.engine.as_ref())?
+                .checkpoint(ctx.engine.as_ref(), None)?;
+        }
+        if compactions {
+            for (lo, hi) in [(0, 1), (1, 3), (2, 3)] {
+                write_compaction_from_commits(ctx.url.as_str(), ctx.store.as_ref(), lo, hi).await?;
+            }
+        }
+        if cleanup {
+            for version in 0..checkpoint_at.unwrap() {
+                ctx.store
+                    .delete(&delta_path_for_version(version, "json"))
+                    .await?;
+            }
+        }
+
+        // WHEN: reconstruct the same target through full, incremental, and exported-hint paths.
+        let full = Snapshot::builder_for(ctx.url.as_str())
+            .with_incremental_crc_replay(replay)
+            .build(ctx.engine.as_ref())?;
+        let restored = Snapshot::builder_for(ctx.url.as_str())
+            .with_snapshot_hint(full.to_snapshot_hint()?)
+            .build(ctx.engine.as_ref())?;
+        let mut snapshots = vec![full.clone(), restored];
+        for base in bases {
+            for base in [
+                base.clone(),
+                Snapshot::builder_for(ctx.url.as_str())
+                    .with_snapshot_hint(base.to_snapshot_hint()?)
+                    .at_version(base.version())
+                    .build(ctx.engine.as_ref())?,
+            ] {
+                snapshots.push(
+                    Snapshot::builder_from(base)
+                        .with_incremental_crc_replay(replay)
+                        .build(ctx.engine.as_ref())?,
+                );
+            }
+        }
+
+        // THEN: every view agrees with the history, including tombstones and current CRC values.
+        for snapshot in snapshots {
+            assert_eq!(snapshot.version(), 3);
+            assert_eq!(snapshot.table_configuration(), full.table_configuration());
+            assert_eq!(
+                scan_paths(snapshot.clone(), ctx.engine.as_ref())?,
+                ["b.parquet", "c.parquet"]
+            );
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_app_id_version("app", ctx.engine.as_ref())?,
+                Some(3)
+            );
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_app_id_version("other", ctx.engine.as_ref())?,
+                Some(1)
+            );
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_app_id_version("expires", ctx.engine.as_ref())?,
+                (!transaction_retention).then_some(1)
+            );
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_app_id_version("missing-time", ctx.engine.as_ref())?,
+                Some(7),
+                "transactions without lastUpdated never expire; checkpoint={:?}",
+                snapshot.log_segment.checkpoint_version
+            );
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_domain_metadata("example", ctx.engine.as_ref())?,
+                None
+            );
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_domain_metadata("other", ctx.engine.as_ref())?,
+                Some("latest".into())
+            );
+            if let Some(stats) = snapshot.get_file_stats_if_present() {
+                assert_eq!((stats.num_files(), stats.table_size_bytes()), (2, 500));
+            }
+        }
+        Ok(())
     }
 
     // ============================================================================

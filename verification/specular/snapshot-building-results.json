@@ -1,0 +1,123 @@
+{
+  "source": "jtuglu1/delta-kernel-rs",
+  "branch": "research/specular-current-main",
+  "production_source_baseline": "b4e09a23af50a478052fdbf81b816238cbbc1826",
+  "specular_revision": "683ed948f186c992d2eb7473132e827bc494efb4",
+  "tlc_jar_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "snapshot_matrix": {
+    "command": "cargo test --locked -p delta_kernel --lib --all-features specular_snapshot_build_paths_agree_on_state_changes",
+    "passed": 192,
+    "failed": 0,
+    "status": "passed after correcting the missing-timestamp test oracle"
+  },
+  "model_checks": [
+    {
+      "config": "replay-cover.cfg",
+      "exit": 0,
+      "expected_exit": 0,
+      "valid_result": true,
+      "states_generated": 42537,
+      "distinct_states": 42537,
+      "violated_invariant": null
+    },
+    {
+      "config": "replay-cover-greedy-control.cfg",
+      "exit": 12,
+      "expected_exit": 12,
+      "valid_result": true,
+      "states_generated": 27249,
+      "distinct_states": 27249,
+      "violated_invariant": "CoversReachableRange"
+    }
+  ],
+  "current_model_bounds": {
+    "versions": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "initial_states": 7680,
+    "reachable_states": 42537,
+    "maximum_depth": 21,
+    "queue_remaining": 0,
+    "inventory": "all subsets of original commits and compacted intervals; query lower bounds and optional required originals"
+  },
+  "mutation_control": {
+    "production_guard_removed": "viable-suffix fallback",
+    "counterexample_states": 5,
+    "is_current_implementation_bug": false
+  },
+  "validation": [
+    {
+      "check": "clippy",
+      "command": [
+        "timeout",
+        "600",
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--benches",
+        "--tests",
+        "--all-features",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "completed_at_utc": "2026-12-19T22:45:33.622038+00:00"
+    },
+    {
+      "check": "rustdoc",
+      "command": [
+        "timeout",
+        "600",
+        "cargo",
+        "doc",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-features",
+        "--no-deps"
+      ],
+      "exit": 0,
+      "completed_at_utc": "2026-12-19T22:45:49.434018+00:00"
+    },
+    {
+      "check": "workspace-tests",
+      "command": [
+        "timeout",
+        "900",
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-features"
+      ],
+      "exit": 0,
+      "completed_at_utc": "2026-12-19T22:51:44.627217+00:00"
+    }
+  ],
+  "new_bugs_reproduced": 0,
+  "implementation_trace_validation_performed": false,
+  "nightly_format_check_performed": false,
+  "workspace_test_totals": {
+    "suite_summaries": 51,
+    "passed": 26712,
+    "failed": 0,
+    "ignored": 84
+  },
+  "maintainer_priorities": {
+    "P0": "incorrect data written to disk, including incorrect persisted metadata",
+    "P1": "incorrect data read from disk",
+    "P2": "other issue without incorrect data read/written"
+  },
+  "priority_counts_new_confirmed_bugs": {
+    "P0": 0,
+    "P1": 0,
+    "P2": 0
+  }
+}

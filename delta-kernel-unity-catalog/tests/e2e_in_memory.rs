@@ -1,5 +1,6 @@
+use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray};
 use delta_kernel::commit_range::CommitRange;
@@ -17,6 +18,7 @@ use delta_kernel_unity_catalog::{
 };
 use rstest::rstest;
 use test_utils::{insert_data_with, read_scan};
+use tokio::task::spawn_blocking;
 use unity_catalog_delta_client_api::{
     Commit, InMemoryUpdateTableClient, TableData, TableIdentifier,
 };
@@ -560,8 +562,12 @@ async fn test_published_snapshot_reads_timestamp_at_checkpoint_version() -> Resu
     Ok(())
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestError> {
+async fn test_publish_retries_after_partial_copy_failure(
+    #[values(false, true)] cleanup_published_source: bool,
+    #[values(1, 2)] publishers: usize,
+) -> Result<(), TestError> {
     // GIVEN: commits 1 and 2 need publishing, but commit 2's staged file is temporarily missing.
     let TestSetup {
         update_table_client,
@@ -581,8 +587,21 @@ async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestErr
         .location
         .to_file_path()
         .unwrap();
+    let staged_first = snapshot
+        .log_segment()
+        .listed
+        .ascending_commit_files
+        .iter()
+        .find(|commit| commit.version == 1)
+        .unwrap()
+        .location
+        .location
+        .to_file_path()
+        .unwrap();
+    let expected_first = fs::read(&staged_first)?;
+    let expected_latest = fs::read(&staged_latest)?;
     let saved_latest = tmp_dir.path().join("saved-latest.json");
-    std::fs::rename(&staged_latest, &saved_latest)?;
+    fs::rename(&staged_latest, &saved_latest)?;
 
     // WHEN: publishing copies commit 1 and then fails to read commit 2.
     let error = snapshot
@@ -598,18 +617,47 @@ async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestErr
     assert!(log_dir.join("00000000000000000001.json").is_file());
     assert!(!log_dir.join("00000000000000000002.json").exists());
 
-    // WHEN: restore staged commit 2 and retry from the original snapshot.
-    std::fs::rename(saved_latest, staged_latest)?;
-    let published = snapshot.publish(engine.as_ref(), &uc_committer(&update_table_client))?;
+    // WHEN: restore commit 2, optionally clean up commit 1's staged source, and retry together.
+    fs::rename(saved_latest, staged_latest)?;
+    if cleanup_published_source {
+        fs::remove_file(staged_first)?;
+    }
+    let start = Arc::new(Barrier::new(publishers));
+    let pending: Vec<_> = (0..publishers)
+        .map(|_| {
+            let snapshot = snapshot.clone();
+            let engine = engine.clone();
+            let committer = uc_committer(&update_table_client);
+            let start = start.clone();
+            spawn_blocking(move || {
+                start.wait();
+                snapshot.publish(engine.as_ref(), &committer)
+            })
+        })
+        .collect();
+    let mut published_snapshots = Vec::new();
+    for task in pending {
+        published_snapshots.push(task.await??);
+    }
 
-    // THEN: accept commit 1's existing published file, publish commit 2, and read after cleanup.
-    std::fs::remove_dir_all(log_dir.join("_staged_commits"))?;
-    let scan = published.scan_builder().build()?;
-    let rows: usize = read_scan(&scan, engine as Arc<dyn Engine>)?
-        .iter()
-        .map(|batch| batch.num_rows())
-        .sum();
-    assert_eq!(rows, 200);
+    // THEN: preserve both commits' bytes and read through each returned snapshot after cleanup.
+    assert_eq!(
+        fs::read(log_dir.join("00000000000000000001.json"))?,
+        expected_first
+    );
+    assert_eq!(
+        fs::read(log_dir.join("00000000000000000002.json"))?,
+        expected_latest
+    );
+    fs::remove_dir_all(log_dir.join("_staged_commits"))?;
+    for published in published_snapshots {
+        let scan = published.scan_builder().build()?;
+        let rows: usize = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum();
+        assert_eq!(rows, 200);
+    }
     Ok(())
 }
 

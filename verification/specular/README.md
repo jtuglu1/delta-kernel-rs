@@ -1,9 +1,26 @@
 # Delta Kernel protocol checks with Specular
 
 These are bounded checks of hand-translated algorithms, not verification of Rust. Each finding
-below has a Rust regression at the affected API. For earlier findings, see the local
-`research/specular-pre-main-rebase` audit branch; this branch carries fixes forward only after
-checking the current upstream code.
+below has a Rust regression at the affected API. Read [FINDINGS.md](FINDINGS.md) before continuing
+the search. It records known reports, candidate dispositions, completed checks, and limitations.
+Keep that ledger and the reproduction artifacts committed on this branch so a fresh checkout
+retains the investigation state.
+
+## Snapshot building and compacted replay
+
+The [snapshot continuation](snapshot-building.md) checks full and incremental construction,
+exported hints, checkpoint and CRC positions, cached CRCs, transaction retention, domain
+tombstones, and overlapping reconciled compactions:
+
+```bash
+cargo test --locked -p delta_kernel --lib --all-features \
+  specular_snapshot_build_paths_agree_on_state_changes
+```
+
+`ReplayCover.tla` checks the compaction-selection algorithm against an independent interval-graph
+oracle. `replay-cover.cfg` preserves the implementation's viable-suffix fallback.
+`replay-cover-greedy-control.cfg` removes that fallback to demonstrate a greedy dead end. The
+control must violate `CoversReachableRange`; it does not represent a current-code bug.
 
 ## Publication retry after cleanup
 
@@ -36,6 +53,30 @@ cargo test -p delta-kernel-unity-catalog --all-features publish_requires_a_prede
 `publish-retry-prefix.cfg` passes 8 states; `publish-retry-prefix-unchecked.cfg` reproduces the
 missing-predecessor counterexample and must exit 12.
 
+## Concurrent publication and cleanup
+
+`ConcurrentPublish.tla` separates the two prefix HEADs, the source GET, the destination HEAD,
+and the create-only PUT. Two publishers can retry the same or overlapping batches while
+cleanup deletes staged sources and older JSONs one object at a time. A buffered source remains
+available to its pending PUT after the staged object is removed.
+
+`concurrent-publish.cfg` starts both publishers at version 1;
+`concurrent-publish-overlap.cfg` starts the second at version 2. Both check historical
+publication order, success through the target, and preservation of retained history. Cleanup
+may remove older JSONs, so a gap in the files currently present is not itself a violation.
+The source-first and prefix-unchecked configurations are negative controls for the already-fixed
+bugs and must exit 12. The model assumes immutable content and does not check byte equality or
+establish an unconditional progress guarantee under repeated failures.
+
+The Rust retry test also covers one or two concurrent callers, with and without cleanup of an
+already-published staged source. It checks commit bytes and scans through every returned snapshot
+after staged-file deletion:
+
+```bash
+cargo test -p delta-kernel-unity-catalog --all-features --test e2e_in_memory \
+  test_publish_retries_after_partial_copy_failure
+```
+
 ## Run the models
 
 With a [Specular](https://github.com/specular-org/Specular) checkout and its TLC jars installed,
@@ -46,9 +87,14 @@ out=$(mktemp -d)
 cp verification/specular/*.{tla,cfg} "$out/"
 (
   cd "$out" || exit 1
-  for cfg in publish-retry*.cfg; do
+  for cfg in *.cfg; do
+    case "$cfg" in
+      concurrent-publish*) spec=ConcurrentPublish.tla ;;
+      replay-cover*) spec=ReplayCover.tla ;;
+      *) spec=PublishRetry.tla ;;
+    esac
     bash "$SPECULAR_REPO/scripts/tlc/run_model_check.sh" \
-      -s PublishRetry.tla -c "$cfg" -w 2 -m 512M -M 128M -t 2
+      -s "$spec" -c "$cfg" -w 2 -m 512M -M 128M -t 2
     printf '%s: exit %s\n' "$cfg" "$?"
   done
 )
