@@ -802,6 +802,111 @@ fn custom_batch_size_engine(storage: Arc<InMemory>, batch_size: usize) -> Delega
         .without_plan_executor()
 }
 
+#[rstest]
+#[case::one_row(1)]
+#[case::two_rows(2)]
+#[case::whole_commit(100)]
+#[tokio::test]
+async fn specular_incremental_cache_matches_chronological_replay(
+    #[case] batch_size: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: all three-commit sequences of re-add, delete, and two-file replacement operations.
+    let operations: [fn() -> Vec<TestAction>; 4] = [
+        || vec![TestAction::Add("A".into())],
+        || vec![TestAction::Remove("A".into())],
+        || vec![TestAction::Add("B".into()), TestAction::Remove("A".into())],
+        || vec![TestAction::Add("A".into()), TestAction::Remove("B".into())],
+    ];
+    for history in 0usize..operations.len().pow(3) {
+        let (storage, _, table_url) = setup_test();
+        let engine = custom_batch_size_engine(storage.clone(), batch_size);
+        add_commit(
+            table_url.as_str(),
+            storage.as_ref(),
+            0,
+            actions_to_string(vec![TestAction::Metadata]),
+        )
+        .await?;
+        let initial = vec![TestAction::Add("A".into()), TestAction::Add("B".into())];
+        add_commit(
+            table_url.as_str(),
+            storage.as_ref(),
+            1,
+            actions_to_string(initial),
+        )
+        .await?;
+        let mut states = vec![HashSet::from([key("A"), key("B")])];
+        let mut choices = history;
+        for version in 2..=4 {
+            let actions = operations[choices % operations.len()]();
+            choices /= operations.len();
+            let mut state = states.last().unwrap().clone();
+            for action in &actions {
+                match action {
+                    TestAction::Add(path) => {
+                        state.insert(key(path));
+                    }
+                    TestAction::Remove(path) => {
+                        state.remove(&key(path));
+                    }
+                    _ => unreachable!("only file actions in the generated history"),
+                }
+            }
+            states.push(state);
+            add_commit(
+                table_url.as_str(),
+                storage.as_ref(),
+                version,
+                actions_to_string(actions),
+            )
+            .await?;
+        }
+
+        // WHEN: every nonempty suffix is applied to its base, with arbitrary JSON batch splits.
+        for target_version in 2..=4 {
+            let snapshot = Snapshot::builder_for(table_url.clone())
+                .at_version(target_version)
+                .build(&engine)?;
+            for base_version in 1..target_version {
+                let base = &states[base_version as usize - 1];
+                let listing = snapshot
+                    .clone()
+                    .incremental_scan_builder(base_version)
+                    .build(&engine)?
+                    .expect("original commits are available")
+                    .into_listing_against_base_closure(|file| base.contains(file))?;
+                let mask: HashSet<_> = listing
+                    .summary
+                    .removes
+                    .union(&listing.summary.duplicate_adds)
+                    .cloned()
+                    .collect();
+                let mut actual: Vec<_> = base.difference(&mask).cloned().collect();
+                for batch in listing.add_files {
+                    let batch = into_record_batch(batch.apply_selection_vector()?);
+                    let adds = get_column!(batch, "add", StructArray);
+                    let paths = get_column!(adds, "path", StringArray);
+                    actual.extend(paths.iter().map(|path| key(path.unwrap())));
+                }
+
+                // THEN: cache rows have exactly the membership and multiplicity of forward replay.
+                let expected = &states[target_version as usize - 1];
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "history={history}, range=({base_version}, {target_version}], batch_size={batch_size}"
+                );
+                assert_eq!(
+                    actual.into_iter().collect::<HashSet<_>>(),
+                    *expected,
+                    "history={history}, range=({base_version}, {target_version}], batch_size={batch_size}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // Regression test for batch-splitting invariance. A single commit contains a mix that
 // stresses path-only state machines: plain Adds, two DV-replacement pairs (same path, Add
 // with new DV plus Remove with old/null DV), and a standalone Remove. Forcing the JSON

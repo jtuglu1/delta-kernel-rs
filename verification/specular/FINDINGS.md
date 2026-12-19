@@ -6,7 +6,8 @@ Keep the ledger, reproduction tests, models, and their validation summaries comm
 branch so another checkout can continue without relying on a previous agent conversation.
 
 The investigation covers full, incremental, and hint-based snapshot building, compacted commit
-files, checkpoints, CRC state, and catalog-provided log tails. Reproduce caller-visible errors
+files, checkpoints, CRC state, and catalog-provided log tails, with continuations into statistics,
+data skipping, incremental file listings, and DV/CDF behavior. Reproduce caller-visible errors
 through Rust APIs. Investigation changes must not repair production behavior.
 
 ## Continuation status
@@ -83,6 +84,30 @@ executed coverage. Exact commands and model outcomes are in
 See [snapshot-building.md](snapshot-building.md) for scope, source correspondence, model bounds,
 and the coverage audit.
 
+## Broader survey
+
+The [statistics, incremental listing, and DV/CDF survey](broad-survey.md) continues from
+`327400c79863c55f5f3778c419625d7b2d5d9520`. It confirmed no new P0, P1, or P2 bug.
+
+- Statistics/skipping: 48 real-write/read cases, containing 3,288 predicate comparisons, passed
+  across JSON/checkpoint sources, all column mapping modes, and enabled/disabled indexing.
+- Incremental listings: 1,152 cache-versus-chronological-replay comparisons passed, including
+  repeated Adds, removals, replacements, and JSON batch splitting.
+- CDF/DVs: 112 range/batch comparisons agreed with changes derived from ordinary snapshots.
+- DV/CDF mask model: 241,594 distinct states completed without a violation. Both artificial
+  guard-removal controls produced the expected counterexamples; they are not new bugs.
+
+Duplicate checks covered issues 2945, 3060, 3996, 4632, 4657, 2198, and 2869. In particular, full
+scan source still acknowledges 2945; its parse-error retry does not fix ordinary pruning before
+deduplication. Declarative DV commit assembly is explicitly unsupported on this source revision.
+Do not claim either an already-reported mechanism or an unreachable successful commit as a new
+finding. Source-level candidates and limits are preserved in the survey report.
+
+Workspace Clippy and strict rustdoc passed. The expanded workspace test/doctest run completed with
+26,767 passed, zero failed, and 84 ignored. Stable formatting passed; nightly-only formatter
+settings were unavailable. Exact commands and model outcomes are in
+[broad-survey-results.json](broad-survey-results.json).
+
 ## Next investigation
 
 Prioritize concrete behavior not already covered by the known findings above:
@@ -91,6 +116,10 @@ Prioritize concrete behavior not already covered by the known findings above:
 - Exact replay boundaries when original commits coexist with overlapping compacted files.
 - Checkpoint replacement and cleanup while an incremental base retains older paths.
 - Full, incremental, and legitimate exported-hint reconstruction of the same target version.
+- Predicate-filtered incremental cache composition when an active file's logical metadata changes;
+  establish a valid history and an actual row consequence before assigning a bug priority.
+- Nested statistics and schema evolution across write/read boundaries beyond the scalar boundary
+  matrix in the broader survey.
 
 Treat `OriginalCommitsUnavailable` and other documented unsupported operations as expected
 outcomes when their preconditions apply. A model counterexample must preserve the implementation's

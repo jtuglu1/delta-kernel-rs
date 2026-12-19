@@ -1,0 +1,240 @@
+{
+  "source_revision": "327400c79863c55f5f3778c419625d7b2d5d9520",
+  "specular_revision": "683ed948f186c992d2eb7473132e827bc494efb4",
+  "branch": "research/specular-current-main",
+  "production_changes": false,
+  "new_confirmed_bugs": [],
+  "focused_rust_checks": [
+    {
+      "command": [
+        "timeout",
+        "10m",
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "delta_kernel",
+        "--test",
+        "integration",
+        "--all-features",
+        "specular_stats_skipping_preserves_matching_rows",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "parameterized_cases": 48,
+      "semantic_comparisons": 3288
+    },
+    {
+      "command": [
+        "timeout",
+        "10m",
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "delta_kernel",
+        "--test",
+        "incremental_scan",
+        "--all-features",
+        "specular_incremental_cache_matches_chronological_replay",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "parameterized_cases": 3,
+      "semantic_comparisons": 1152
+    },
+    {
+      "command": [
+        "timeout",
+        "10m",
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "delta_kernel",
+        "--test",
+        "integration",
+        "--all-features",
+        "specular_cdf_dv_ranges_match_snapshot_row_differences",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "parameterized_cases": 4,
+      "semantic_comparisons": 112
+    }
+  ],
+  "models": [
+    {
+      "model": "CdfDvBatches.tla",
+      "config": "cdf-dv-batches.cfg",
+      "max_physical_rows": 6,
+      "mutation_control": false,
+      "exit_code": 0,
+      "generated_states": 1169832,
+      "distinct_states": 241594,
+      "violated_invariant": null,
+      "outcome": "completed without violation"
+    },
+    {
+      "model": "CdfDvBatches.tla",
+      "config": "cdf-dv-batches-extension-control.cfg",
+      "max_physical_rows": 3,
+      "mutation_control": true,
+      "exit_code": 12,
+      "generated_states": 286,
+      "distinct_states": 286,
+      "violated_invariant": "EmitsExactlyVisibleChanges",
+      "outcome": "expected invariant violation",
+      "counterexample_states": 2
+    },
+    {
+      "model": "CdfDvBatches.tla",
+      "config": "cdf-dv-batches-exhaustion-control.cfg",
+      "max_physical_rows": 3,
+      "mutation_control": true,
+      "exit_code": 12,
+      "generated_states": 972,
+      "distinct_states": 962,
+      "violated_invariant": "EmitsExactlyVisibleChanges",
+      "outcome": "expected invariant violation",
+      "counterexample_states": 3
+    }
+  ],
+  "enabled_model_invariants": [
+    "TypeOK",
+    "EmitsExactlyVisibleChanges",
+    "PairedChangesDisjoint"
+  ],
+  "model_assumptions": [
+    "immutable physical file with in-order row reads",
+    "DV indices within physical file bounds",
+    "no row-group pruning in CDF physical read",
+    "all positive-size partitions into read batches",
+    "independent resolved sides may advance in either order"
+  ],
+  "trace_validation_performed": false,
+  "workspace_validation": [
+    {
+      "name": "format",
+      "command": [
+        "timeout",
+        "60s",
+        "rustfmt",
+        "--edition",
+        "2024",
+        "kernel/tests/incremental_scan.rs",
+        "kernel/tests/integration/data_skipping.rs",
+        "kernel/tests/integration/features/cdf.rs"
+      ],
+      "exit_code": 0,
+      "started_at": "2026-12-19T23:25:22.053932+00:00",
+      "finished_at": "2026-12-19T23:25:22.091071+00:00"
+    },
+    {
+      "name": "format-check",
+      "command": [
+        "timeout",
+        "60s",
+        "rustfmt",
+        "--edition",
+        "2024",
+        "--check",
+        "kernel/tests/incremental_scan.rs",
+        "kernel/tests/integration/data_skipping.rs",
+        "kernel/tests/integration/features/cdf.rs"
+      ],
+      "exit_code": 0,
+      "started_at": "2026-12-19T23:25:22.091499+00:00",
+      "finished_at": "2026-12-19T23:25:22.126429+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "timeout",
+        "10m",
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--benches",
+        "--tests",
+        "--all-features",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "started_at": "2026-12-19T23:25:22.126720+00:00",
+      "finished_at": "2026-12-19T23:25:42.100664+00:00",
+      "toolchain": "1.98.1; Cargo build-storage wrapper; cached cargo-clippy/rustc in PATH and RUSTC"
+    },
+    {
+      "name": "rustdoc",
+      "command": [
+        "timeout",
+        "10m",
+        "cargo",
+        "doc",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-features",
+        "--no-deps"
+      ],
+      "exit_code": 0,
+      "started_at": "2026-12-19T23:25:42.101127+00:00",
+      "finished_at": "2026-12-19T23:25:48.009858+00:00",
+      "environment": {
+        "RUSTDOCFLAGS": "-D warnings"
+      }
+    },
+    {
+      "name": "workspace-tests",
+      "command": [
+        "timeout",
+        "15m",
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-features"
+      ],
+      "exit_code": 0,
+      "started_at": "2026-12-19T23:25:48.010480+00:00",
+      "finished_at": "2026-12-19T23:28:06.880017+00:00"
+    }
+  ],
+  "workspace_test_summary": {
+    "test_result_sections": 51,
+    "passed": 26767,
+    "failed": 0,
+    "ignored": 84,
+    "measured": 0,
+    "filtered_out": 0
+  },
+  "limits": [
+    "nightly-only rustfmt settings were not available; stable formatting completed",
+    "ignored tests were not executed",
+    "separate integration-tests workspace and alternate Arrow-version matrix not run",
+    "finite hand-translated model is not verification of Rust",
+    "focused row predicate oracle uses the same DefaultEngine as the scan",
+    "initial unprivileged TLC execution could not open its local management socket; the supported execution environment completed the retained v2 runs"
+  ],
+  "known_issue_discussions_checked": [
+    2945,
+    3060,
+    3996,
+    4632,
+    4657,
+    2198,
+    2869
+  ]
+}

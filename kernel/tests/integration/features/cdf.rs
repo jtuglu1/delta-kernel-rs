@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::RecordBatch;
+use delta_kernel::arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::engine::arrow_conversion::TryFromKernel as _;
@@ -8,11 +9,11 @@ use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::expressions::{Predicate as Pred, expr};
 use delta_kernel::schema::schema_ref;
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{KernelError, PredicateRef, Version};
+use delta_kernel::{KernelError, PredicateRef, Snapshot, Version};
 use itertools::Itertools;
 use test_utils::{
     add_commit, create_default_engine, create_default_engine_with_batch, create_table,
-    engine_store_setup, load_test_data,
+    engine_store_setup, get_column, load_test_data, read_scan,
 };
 use url::Url;
 
@@ -140,6 +141,85 @@ fn cdf_with_deletion_vector_is_batch_size_invariant() -> delta_kernel::Result<()
         let mut expected_lines: Vec<&str> = formatted.trim().lines().collect();
         sort_lines!(expected_lines);
         assert_batches_sorted_eq!(expected_lines, &actual);
+    }
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::one_row(1)]
+#[case::three_rows(3)]
+#[case::seven_rows(7)]
+#[case::whole_file(100)]
+fn specular_cdf_dv_ranges_match_snapshot_row_differences(
+    #[case] batch_size: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a physical file whose DV history deletes, restores, and swaps visible rows.
+    let test_name = "cdf-table-with-dv";
+    let test_dir = load_test_data("tests/data", test_name)?;
+    let table_url = Url::from_directory_path(test_dir.path().join(test_name)).unwrap();
+    let engine = create_default_engine_with_batch(&table_url, Some(batch_size))?;
+    let mut previous = BTreeSet::new();
+    let mut changes_by_version = Vec::new();
+    for version in 0..=6 {
+        let snapshot = Snapshot::builder_for(table_url.clone())
+            .at_version(version)
+            .build(engine.as_ref())?;
+        let scan = snapshot.scan_builder().build()?;
+        let mut current = BTreeSet::new();
+        for batch in read_scan(&scan, engine.clone())? {
+            let values = get_column!(batch, "value", Int32Array);
+            current.extend(values.values().iter().copied());
+        }
+        let mut changes = Vec::new();
+        for value in current.difference(&previous) {
+            changes.push((*value, "insert".to_string(), version as i64));
+        }
+        for value in previous.difference(&current) {
+            changes.push((*value, "delete".to_string(), version as i64));
+        }
+        changes_by_version.push(changes);
+        previous = current;
+    }
+    assert_eq!(previous, (0..10).collect());
+
+    // WHEN: CDF reads every inclusive subrange, splitting physical rows at different boundaries.
+    for start in 0..=6 {
+        for end in start..=6 {
+            let batches = read_cdf_for_table_with_batch_size(
+                test_name,
+                start,
+                Some(end),
+                None,
+                Some(batch_size),
+            )?;
+            let mut actual = Vec::new();
+            for batch in batches {
+                let values = get_column!(batch, "value", Int32Array);
+                let change_types = get_column!(batch, "_change_type", StringArray);
+                let versions = get_column!(batch, "_commit_version", Int64Array);
+                actual.extend((0..batch.num_rows()).map(|row| {
+                    (
+                        values.value(row),
+                        change_types.value(row).to_string(),
+                        versions.value(row),
+                    )
+                }));
+            }
+            let mut expected: Vec<_> = changes_by_version[start as usize..=end as usize]
+                .iter()
+                .flatten()
+                .cloned()
+                .collect();
+            actual.sort();
+            expected.sort();
+
+            // THEN: each change occurs exactly once, with the direction and version implied by
+            // successive ordinary snapshot reads. This also rejects extra tail rows from a mask.
+            assert_eq!(
+                actual, expected,
+                "CDF mismatch for [{start}, {end}] at batch_size={batch_size}"
+            );
+        }
     }
     Ok(())
 }

@@ -6,6 +6,15 @@ the search. It records known reports, candidate dispositions, completed checks, 
 Keep that ledger and the reproduction artifacts committed on this branch so a fresh checkout
 retains the investigation state.
 
+## Statistics, incremental listings, and DV/CDF
+
+The [broader survey](broad-survey.md) adds real-API differential tests for statistics/skipping,
+incremental file-list caches, and CDF changes compared with successive snapshots. It found no new
+correctness bug. `CdfDvBatches.tla` checks every DV transition and batch partition for files of up
+to six rows; its two artificial mutation controls demonstrate why the existing paired-mask
+extension and exhaustion guards are necessary. Exact results and limits are in
+[broad-survey-results.json](broad-survey-results.json).
+
 ## Snapshot building and compacted replay
 
 The [snapshot continuation](snapshot-building.md) checks full and incremental construction,
@@ -91,6 +100,7 @@ cp verification/specular/*.{tla,cfg} "$out/"
     case "$cfg" in
       concurrent-publish*) spec=ConcurrentPublish.tla ;;
       replay-cover*) spec=ReplayCover.tla ;;
+      cdf-dv-batches*) spec=CdfDvBatches.tla ;;
       *) spec=PublishRetry.tla ;;
     esac
     bash "$SPECULAR_REPO/scripts/tlc/run_model_check.sh" \

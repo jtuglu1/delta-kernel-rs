@@ -1,0 +1,22 @@
+Artificial mutation control; not a current implementation bug.
+Invariant: EmitsExactlyVisibleChanges
+
+State 1: <Initial predicate>
+/\ after = {0}
+/\ position = [insert |-> 2, delete |-> 0]
+/\ emitted = [insert |-> {}, delete |-> {}]
+/\ mode = "pair"
+/\ masks = [ insert |-> [present |-> FALSE, bits |-> <<>>],
+  delete |-> [present |-> TRUE, bits |-> <<TRUE>>] ]
+/\ before = {}
+/\ rowCount = 2
+
+State 2: <Next line 89, col 9 to line 89, col 72 of module CdfDvBatches>
+/\ after = {0}
+/\ position = [insert |-> 2, delete |-> 2]
+/\ emitted = [insert |-> {}, delete |-> {0, 1}]
+/\ mode = "pair"
+/\ masks = [ insert |-> [present |-> FALSE, bits |-> <<>>],
+  delete |-> [present |-> FALSE, bits |-> <<>>] ]
+/\ before = {}
+/\ rowCount = 2

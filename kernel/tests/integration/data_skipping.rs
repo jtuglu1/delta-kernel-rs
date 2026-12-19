@@ -19,6 +19,7 @@ use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{
     Expression as Expr, Predicate as Pred, PredicateRef, Scalar, col, column_name, expr, lit,
 };
@@ -31,15 +32,15 @@ use delta_kernel::schema::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Error, KernelError, Snapshot, SnapshotRef};
+use delta_kernel::{Engine, Error, KernelError, Snapshot, SnapshotRef};
 use rstest::rstest;
 use serde::Serialize;
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::{
-    CapturingReporter, add_commit, create_table_and_load_snapshot,
-    install_thread_local_metrics_reporter, into_record_batch, test_table_setup_mt,
+    CapturingReporter, add_commit, create_table_and_load_snapshot, get_column,
+    install_thread_local_metrics_reporter, into_record_batch, read_scan, test_table_setup_mt,
     write_batch_to_table,
 };
 use url::Url;
@@ -48,6 +49,134 @@ use crate::common::read_utils::collect_scan_paths;
 use crate::common::write_utils::set_table_properties;
 
 type TestEngine = DefaultEngine<TokioMultiThreadExecutor>;
+
+#[rstest]
+#[case::strings(vec![
+    Scalar::from(""),
+    Scalar::from("\0"),
+    Scalar::from("a".repeat(31)),
+    Scalar::from("a".repeat(32)),
+    Scalar::from("a".repeat(33)),
+    Scalar::from(format!("{}\u{7f}", "a".repeat(32))),
+    Scalar::from("\u{e9}".repeat(16)),
+    Scalar::from("\u{e9}".repeat(33)),
+    Scalar::from(format!("{}z", "\u{10ffff}".repeat(65))),
+])]
+#[case::timestamps([-1_000_001, -1_001, -1_000, -999, -1, 0, 1, 999, 1_000, 1_001,
+    1_000_001].into_iter().map(Scalar::Timestamp).collect())]
+#[case::decimals([-10i128.pow(30), -9_223_372_036_854_775_809, -1, 0, 1,
+    9_223_372_036_854_775_809, 10i128.pow(30)].into_iter()
+    .map(|value| Scalar::decimal(value, 38, 6).unwrap()).collect())]
+#[case::floating_points(vec![
+    f64::NEG_INFINITY, -f64::MAX, -1.0, -0.0, 0.0, f64::from_bits(1), 1.0,
+    f64::MAX, f64::INFINITY, f64::NAN, f64::from_bits(0xfff8_0000_0000_0001),
+].into_iter().map(Scalar::Double).collect())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn specular_stats_skipping_preserves_matching_rows(
+    #[case] mut values: Vec<Scalar>,
+    #[values("none", "name", "id")] column_mapping: &str,
+    #[values(false, true)] use_checkpoint: bool,
+    #[values("-1", "0")] indexed_columns: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: real Parquet writes with null-only files and values at serialization boundaries.
+    let data_type = values[0].data_type();
+    let probes = values.clone();
+    values.extend(std::iter::repeat_n(Scalar::Null(data_type.clone()), 3));
+    let schema = schema_ref! {
+        not_null "id": LONG,
+        nullable "value": (data_type),
+    };
+    let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let mut snapshot = create_table_and_load_snapshot(
+        &table_path,
+        schema.clone(),
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", column_mapping)],
+    )?;
+    snapshot = set_table_properties(
+        &table_path,
+        &table_url,
+        engine.as_ref(),
+        snapshot.version(),
+        &[("delta.dataSkippingNumIndexedCols", indexed_columns)],
+    )?;
+    let rows = values
+        .into_iter()
+        .enumerate()
+        .map(|(id, value)| vec![Scalar::Long(id as i64), value])
+        .collect();
+    let source = into_record_batch(
+        engine
+            .evaluation_handler()
+            .create_many(schema.clone(), rows)?,
+    );
+    for offset in (0..source.num_rows()).step_by(3) {
+        snapshot = write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            source.slice(offset, 3.min(source.num_rows() - offset)),
+            HashMap::new(),
+        )
+        .await?;
+    }
+    if use_checkpoint {
+        snapshot.checkpoint(engine.as_ref(), None)?;
+    }
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+
+    // WHEN: skipping evaluates comparisons, negation, and null checks against generated stats.
+    let mut predicates = vec![
+        Pred::is_null(col!("value")),
+        Pred::is_not_null(col!("value")),
+    ];
+    for value in probes {
+        predicates.extend([
+            Pred::lt(col!("value"), value.clone()),
+            Pred::le(col!("value"), value.clone()),
+            Pred::eq(col!("value"), value.clone()),
+            Pred::ne(col!("value"), value.clone()),
+            Pred::ge(col!("value"), value.clone()),
+            Pred::gt(col!("value"), value.clone()),
+            Pred::not(Pred::or(
+                Pred::lt(col!("value"), value),
+                Pred::is_null(col!("value")),
+            )),
+        ]);
+    }
+    for predicate in predicates {
+        let predicate = Arc::new(predicate);
+        let evaluator = engine
+            .evaluation_handler()
+            .new_predicate_evaluator(schema.clone(), predicate.clone())?;
+        let matching_ids = |batch: &RecordBatch| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+            let selected =
+                into_record_batch(evaluator.evaluate(&ArrowEngineData::new(batch.clone()))?);
+            let selected = get_column!(selected, "output", BooleanArray);
+            let ids = get_column!(batch, "id", Int64Array);
+            Ok((0..batch.num_rows())
+                .filter(|row| selected.is_valid(*row) && selected.value(*row))
+                .map(|row| ids.value(row))
+                .collect())
+        };
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(predicate.clone())
+            .build()?;
+        let mut actual = Vec::new();
+        for batch in read_scan(&scan, engine.clone())? {
+            actual.extend(matching_ids(&batch)?);
+        }
+        actual.sort();
+        let expected = matching_ids(&source)?;
+
+        // THEN: applying the predicate to original rows and to skipped scan output agrees exactly.
+        // The source-row oracle reads no file statistics and also catches changed stored values.
+        assert_eq!(actual, expected, "predicate={predicate}");
+    }
+    Ok(())
+}
 
 /// Flat schema with `c0..c4`. `delta.dataSkippingNumIndexedCols=2` keeps stats on `c0` and
 /// `c1`; `c2..c4` are past-cap.
