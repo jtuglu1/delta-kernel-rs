@@ -5,17 +5,115 @@ use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::datatypes::{Int32Type, Int64Type};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{MetadataColumnSpec, schema_ref};
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
 use delta_kernel::transaction::{RowTrackingMetadataColumns, UpdateTableOperation};
 use delta_kernel::{Engine, KernelResult, Snapshot};
 use test_utils::{
-    assert_result_error_with_message, insert_data, into_record_batch, read_scan, test_table_setup,
-    test_table_setup_mt,
+    assert_result_error_with_message, insert_data, into_record_batch, read_actions_from_commit,
+    read_scan, test_table_setup, test_table_setup_mt,
 };
+use url::Url;
 
 use crate::common::read_utils::read_row_tracking_scan;
+
+#[rstest::rstest]
+#[case::last_available_id(i64::MAX - 1, &[1usize], false)]
+#[case::exhausted_before_append(i64::MAX, &[1usize], true)]
+#[case::range_crosses_limit(i64::MAX - 1, &[2usize], true)]
+#[case::second_file_crosses_limit(i64::MAX - 1, &[1usize, 1], true)]
+#[ignore = "Specular reproduction: row-ID exhaustion must reject without publishing wrapped state"]
+#[tokio::test]
+async fn specular_row_id_reservations_do_not_wrap_on_append(
+    #[case] reserved_high_water_mark: i64,
+    #[case] rows_per_file: &[usize],
+    #[case] should_reject: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an enabled table reserves row IDs through the supported coordination API.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let schema = schema_ref! { nullable "number": INTEGER };
+    let snapshot = kernel_create_table(&table_path, schema.clone(), "specular", true)
+        .with_table_properties([("delta.enableRowTracking", "true")])
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let reservation = snapshot
+        .update_table(UpdateTableOperation::Write, "specular", false)
+        .build(engine.as_ref())?
+        .with_row_tracking_high_water_mark(reserved_high_water_mark)?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let reserved_version = reservation.version();
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        snapshot
+            .reader()
+            .get_row_tracking_high_water_mark(engine.as_ref())?,
+        Some(reserved_high_water_mark)
+    );
+
+    // WHEN: actual Parquet files request the last available ID or cross the LONG boundary.
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "specular", true)
+        .build(engine.as_ref())?;
+    let context = txn.write_state()?.write_context_builder().build()?;
+    for row_count in rows_per_file {
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.as_ref().try_into_arrow()?),
+            vec![Arc::new(Int32Array::from(vec![7; *row_count]))],
+        )?;
+        let additions = engine
+            .write_parquet(&ArrowEngineData::new(batch), &context)
+            .await?;
+        txn.stage_file_additions(additions);
+    }
+    let result = txn.commit(engine.as_ref(), &FileSystemCommitter);
+    let disk = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let disk_high_water_mark = disk
+        .reader()
+        .get_row_tracking_high_water_mark(engine.as_ref())?;
+    println!(
+        "reservation={reserved_high_water_mark}, rows={rows_per_file:?}, version={}, high_water_mark={disk_high_water_mark:?}",
+        disk.version()
+    );
+    if disk.version() > reserved_version {
+        let adds = read_actions_from_commit(&table_url, disk.version(), "add")?;
+        println!("persisted Add actions: {adds:?}");
+        let batches =
+            read_row_tracking_scan(disk.clone(), engine.clone(), [MetadataColumnSpec::RowId])?;
+        let row_ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name(MetadataColumnSpec::RowId.text_value())
+                    .unwrap()
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        println!("persisted row IDs read through Scan::execute: {row_ids:?}");
+        if !should_reject {
+            assert_eq!(row_ids, vec![i64::MAX]);
+        }
+    }
+
+    // THEN: exhaustion returns an error before publication; the final available ID still works.
+    if should_reject {
+        assert!(result.is_err(), "an exhausted row-ID range was committed");
+        assert_eq!(disk.version(), reserved_version);
+        assert_eq!(disk_high_water_mark, Some(reserved_high_water_mark));
+    } else {
+        result?.unwrap_committed();
+        assert_eq!(disk_high_water_mark, Some(i64::MAX));
+        assert_eq!(disk.version(), reserved_version + 1);
+    }
+    Ok(())
+}
+
 mod row_tracking_preservation {
     use std::collections::HashMap;
 

@@ -1,0 +1,23 @@
+{
+  "source": "4615d961e1e11e2ae61eadb60b0aed12d81fbb90",
+  "branch": "research/specular-current-main",
+  "issue": "https://github.com/delta-io/delta-kernel-rs/issues/4688",
+  "reproductions": [
+    {
+      "name": "checked arithmetic",
+      "command": "cargo test --locked --offline -p delta_kernel --test integration --all-features specular_ict_max_rejects_next_commit -- --ignored --nocapture",
+      "exit_code": 101,
+      "expected_exit_code": 101,
+      "log": ".specular-lite/metadata-depth/output/ict-max-debug-v1.log",
+      "outcome": "panicked with attempt to add with overflow at Transaction::get_in_commit_timestamp"
+    },
+    {
+      "name": "wrapping arithmetic",
+      "command": "cargo test --config profile.test.package.delta_kernel.overflow-checks=false --locked --offline -p delta_kernel --test integration --all-features specular_ict_max_rejects_next_commit -- --ignored --nocapture",
+      "exit_code": 101,
+      "expected_exit_code": 101,
+      "log": ".specular-lite/metadata-depth/output/ict-max-wrapping-v1.log",
+      "outcome": "commit version 1 was published with a wall-clock inCommitTimestamp lower than the previous i64::MAX value"
+    }
+  ]
+}

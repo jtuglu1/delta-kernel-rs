@@ -13,6 +13,7 @@ use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{Predicate as Pred, PredicateRef, Scalar, expr};
 use delta_kernel::incremental_scan::{
     IncrementalListing, IncrementalListingAgainstBase, IncrementalScanStream,
@@ -23,21 +24,25 @@ use delta_kernel::object_store::ObjectStoreExt;
 use delta_kernel::object_store::memory::InMemory;
 use delta_kernel::object_store::path::Path as ObjectStorePath;
 use delta_kernel::scan::PartitionValuesOptions;
-use delta_kernel::scan::state::ScanFile;
+use delta_kernel::scan::state::{ScanFile, transform_to_logical};
 use delta_kernel::schema::{StructType, schema_ref};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::delta_kernel_default_engine::json::DefaultJsonHandler;
-use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use test_utils::delta_kernel_default_engine::parquet::DataFileMetadata;
+use test_utils::delta_kernel_default_engine::{
+    DefaultEngine, DefaultEngineBuilder, build_add_file_metadata,
+};
 use test_utils::log_compaction::write_compaction_from_commits;
 use test_utils::{
     TestAction, actions_to_string, actions_to_string_catalog_managed,
     actions_to_string_partitioned, add_commit, add_staged_commit, assert_result_error_with_message,
     create_log_path, create_table_and_load_snapshot, delta_path_for_version, get_column,
-    into_record_batch, test_table_setup_mt, write_batch_to_table,
+    into_record_batch, read_scan, test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -2436,6 +2441,183 @@ fn full_scan_surviving_paths(
         paths = sm?.visit_scan_files(paths, insert_path)?;
     }
     Ok(paths)
+}
+
+#[rstest]
+#[case::unfiltered_delta(false)]
+#[case::filtered_delta(true)]
+#[ignore = "Specular reproduction: a pruned re-add must invalidate stale cached partition metadata"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn specular_filtered_readd_drops_stale_partition_rows(
+    #[case] filter_delta: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a cached file whose logical partition is changed by recommitting its Add metadata.
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let schema = schema_ref! { nullable "number": INTEGER, nullable "p": INTEGER };
+    let empty = create_table(&table_path, schema.clone(), "specular", true)
+        .with_data_layout(DataLayout::partitioned(["p"]))
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let mut initial = empty
+        .update_table(UpdateTableOperation::Write, "specular", true)
+        .build(engine.as_ref())?;
+    let context = initial
+        .write_state()?
+        .write_context_builder()
+        .with_partition_values(HashMap::from([("p".into(), Scalar::Integer(1))]))
+        .build()?;
+    assert!(!context.physical_data_schema().contains("p"));
+    let batch = RecordBatch::try_new(
+        Arc::new(context.logical_data_schema().as_ref().try_into_arrow()?),
+        vec![Arc::new(Int32Array::from(vec![7]))],
+    )?;
+    let initial_metadata = into_record_batch(
+        engine
+            .write_parquet(&ArrowEngineData::new(batch), &context)
+            .await?,
+    );
+    let path = get_column!(initial_metadata, "path", StringArray)
+        .value(0)
+        .to_string();
+    let file = engine.storage_handler().head(&table_url.join(&path)?)?;
+    let stats = get_column!(initial_metadata, "stats", StructArray).clone();
+    initial.stage_file_additions(Box::new(ArrowEngineData::new(initial_metadata)));
+    let base = initial
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let base_version = base.version();
+    let predicate: PredicateRef = Arc::new(Pred::from_expr(expr!(col("p") == 1i32)));
+    let base_scan = base
+        .clone()
+        .scan_builder()
+        .with_predicate(predicate.clone())
+        .build()?;
+    let mut cache: Vec<ScanFile> = Vec::new();
+    for metadata in base_scan.scan_metadata(engine.as_ref())? {
+        cache = metadata?.visit_scan_files(cache, |files, file| files.push(file))?;
+    }
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache[0].partition_values["p"], "1");
+
+    let mut update = base
+        .update_table(UpdateTableOperation::Write, "specular", true)
+        .build(engine.as_ref())?;
+    let new_context = update
+        .write_state()?
+        .write_context_builder()
+        .with_partition_values(HashMap::from([("p".into(), Scalar::Integer(2))]))
+        .build()?;
+    update.stage_file_additions(build_add_file_metadata(
+        DataFileMetadata::new(file, stats),
+        &new_context,
+    )?);
+    let committed = update
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let target = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(target.version(), committed.version());
+
+    // Checkpoint only the newest metadata so full replay's known issue 2945 cannot resurrect
+    // the old Add. Keep the original JSONs available for the incremental scan.
+    target.checkpoint(engine.as_ref(), None)?;
+    let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let fresh_scan = fresh.clone().scan_builder().build()?;
+    let fresh_rows = read_scan(&fresh_scan, engine.clone())?;
+    assert_eq!(
+        fresh_rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1
+    );
+    assert_eq!(get_column!(fresh_rows[0], "p", Int32Array).value(0), 2);
+    let filtered_fresh = fresh
+        .scan_builder()
+        .with_predicate(predicate.clone())
+        .build()?;
+    assert_eq!(
+        read_scan(&filtered_fresh, engine.clone())?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        0
+    );
+
+    // WHEN: the documented remove/duplicate masks and streamed Adds advance the cached listing.
+    let base_keys: HashSet<_> = cache.iter().map(|file| key(&file.path)).collect();
+    let listing = target
+        .incremental_scan_builder(base_version)
+        .with_predicate(filter_delta.then_some(predicate))
+        .build(engine.as_ref())?
+        .expect("the original commit is retained")
+        .into_listing_against_base_iter(&base_keys)?;
+    println!(
+        "filter_delta={filter_delta}, duplicate_adds={:?}, removes={:?}, add_batches={}",
+        listing.summary.duplicate_adds,
+        listing.summary.removes,
+        listing.add_files.len()
+    );
+    let mask: HashSet<_> = listing
+        .summary
+        .removes
+        .union(&listing.summary.duplicate_adds)
+        .cloned()
+        .collect();
+    cache.retain(|file| !mask.contains(&key(&file.path)));
+    let mut latest_files: Vec<ScanFile> = Vec::new();
+    for metadata in fresh_scan.scan_metadata(engine.as_ref())? {
+        latest_files = metadata?.visit_scan_files(latest_files, |files, file| files.push(file))?;
+    }
+    for additions in listing.add_files {
+        let additions = into_record_batch(additions.apply_selection_vector()?);
+        let adds = get_column!(additions, "add", StructArray);
+        let paths = get_column!(adds, "path", StringArray);
+        for path in paths.iter().flatten() {
+            // New Add rows receive the current Kernel-generated file transform. Existing cached
+            // entries retain their original transforms, as a delta-on-base cache requires.
+            cache.push(
+                latest_files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .unwrap()
+                    .clone(),
+            );
+        }
+    }
+
+    let mut rows_matching_predicate = Vec::new();
+    for file in cache {
+        let metadata = engine
+            .storage_handler()
+            .head(&table_url.join(&file.path)?)?;
+        for batch in engine.parquet_handler().read_parquet_files(
+            &[metadata],
+            base_scan.physical_schema().clone(),
+            None,
+        )? {
+            let logical = transform_to_logical(
+                engine.as_ref(),
+                batch?,
+                base_scan.physical_schema(),
+                base_scan.logical_schema(),
+                file.transform.clone(),
+            )?;
+            let logical = into_record_batch(logical);
+            let values = get_column!(logical, "number", Int32Array);
+            let partitions = get_column!(logical, "p", Int32Array);
+            for row in 0..logical.num_rows() {
+                if partitions.value(row) == 1 {
+                    rows_matching_predicate.push((values.value(row), partitions.value(row)));
+                }
+            }
+        }
+    }
+
+    // THEN: even after predicate reapplication, no old p=1 row may survive the p=2 metadata update.
+    assert!(
+        rows_matching_predicate.is_empty(),
+        "cached read returned stale rows: {rows_matching_predicate:?}"
+    );
+    Ok(())
 }
 
 // Reconciling a base full scan with the incremental delta reproduces a full scan at the target,

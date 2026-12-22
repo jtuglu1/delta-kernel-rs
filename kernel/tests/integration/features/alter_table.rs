@@ -1788,6 +1788,78 @@ fn physical_name_for_field(field: &StructField) -> &str {
     }
 }
 
+#[rstest]
+#[case::fresh_name_identity("name", 3, "phys-new")]
+#[case::reused_name_identity("name", 2, "phys-old")]
+#[case::reused_id_identity("id", 2, "phys-old")]
+#[case::reused_id_only("id", 2, "phys-new")]
+#[ignore = "Specular reproduction: add_column must reject reuse of a dropped physical identity"]
+#[tokio::test]
+async fn specular_add_column_rejects_dropped_identity_reuse(
+    #[case] cm_mode: &str,
+    #[case] reused_id: i64,
+    #[case] reused_physical_name: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a name-mode table has an old file whose second column uses a mapped physical name.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! {
+        (fixtures::cm_field("keep", 1, "phys-keep", DataType::INTEGER)),
+        (fixtures::cm_field("old", 2, "phys-old", DataType::INTEGER)),
+    };
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", cm_mode)],
+    )?;
+    let old_batch = RecordBatch::try_new(
+        Arc::new(
+            snapshot
+                .schema()
+                .as_ref()
+                .try_into_arrow()
+                .map_err(KernelError::from)?,
+        ),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![7])),
+        ],
+    )
+    .map_err(KernelError::from)?;
+    let with_old_data =
+        write_batch_to_table(&snapshot, engine.as_ref(), old_batch, HashMap::new()).await?;
+
+    // WHEN: the old column is dropped, then a new column reuses its physical name.
+    let keep = with_old_data.schema().field("keep").unwrap().clone();
+    let without_old = StructType::try_new([keep]).unwrap();
+    let dropped = with_old_data
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_schema(Arc::new(without_old))
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let reused = fixtures::cm_field("new", reused_id, reused_physical_name, DataType::INTEGER);
+    let added = dropped
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(reused)
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: the new logical column is absent from the old file, not bound to dropped data.
+    let scan = added.scan_builder().build()?;
+    let batches = test_utils::read_scan(&scan, engine.clone())?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let new_values = test_utils::get_column!(batches[0], "new", Int32Array);
+    assert!(
+        new_values.is_null(0),
+        "{cm_mode} mode: new column read the dropped column's old value: {new_values:?}"
+    );
+    Ok(())
+}
+
 /// ADD COLUMN with both `delta.columnMapping.id` and `delta.columnMapping.physicalName`
 /// pre-populated: the connector-supplied metadata is preserved verbatim. `maxColumnId`
 /// advances to the supplied id when it exceeds the existing max.

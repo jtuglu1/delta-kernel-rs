@@ -1,0 +1,31 @@
+{
+  "source": "4615d961e1e11e2ae61eadb60b0aed12d81fbb90",
+  "branch": "research/specular-current-main",
+  "issue": "https://github.com/delta-io/delta-kernel-rs/issues/4686",
+  "rust_reproduction": {
+    "command": "cargo test --locked --offline -p delta_kernel --test integration --all-features specular_add_column_rejects_dropped_identity_reuse -- --ignored --nocapture",
+    "exit_code": 101,
+    "expected_exit_code": 101,
+    "passed": 1,
+    "failed": 3,
+    "log": ".specular-lite/metadata-depth/output/add-column-identity-v2.log",
+    "outcome": "fresh name-mode identity passed; name-mode full identity reuse, ID-mode full identity reuse, and ID-mode dropped-ID-only reuse each returned the dropped value 7"
+  },
+  "model_checks": [
+    {
+      "command": "python3 /tmp/specular/skills/specular-lite/scripts/tlc.py parse verification/specular/AddColumnIdentityReuse.tla --log .specular-lite/metadata-depth/output/add-column-model-v1/parse-v2.log",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 /tmp/specular/skills/specular-lite/scripts/tlc.py check verification/specular/AddColumnIdentityReuse.tla --config add-column-identity-fresh.cfg --log .specular-lite/metadata-depth/output/add-column-model-v1/fresh-v2.log",
+      "exit_code": 0,
+      "outcome": "fresh-identity control completed without an invariant violation"
+    },
+    {
+      "command": "python3 /tmp/specular/skills/specular-lite/scripts/tlc.py check verification/specular/AddColumnIdentityReuse.tla --config add-column-identity-reuse.cfg --log .specular-lite/metadata-depth/output/add-column-model-v1/reuse-v2.log",
+      "exit_code": 12,
+      "expected_exit_code": 12,
+      "outcome": "expected NewColumnAbsentFromOldFiles violation in three states"
+    }
+  ]
+}

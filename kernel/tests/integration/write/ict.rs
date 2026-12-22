@@ -74,6 +74,78 @@ async fn generate_and_add_data_file(
     Ok(())
 }
 
+#[ignore = "Specular reproduction: ICT exhaustion must reject before publishing wrapped metadata"]
+#[tokio::test]
+async fn specular_ict_max_rejects_next_commit() -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an ICT-enabled table whose newest commit carries the final signed timestamp.
+    let tmp_dir = TempDir::new()?;
+    let table_url = Url::from_directory_path(tmp_dir.path()).unwrap();
+    let log_dir = tmp_dir.path().join("_delta_log");
+    std::fs::create_dir_all(&log_dir)?;
+    let schema = get_simple_int_schema();
+    let schema_json = serde_json::to_string(schema.as_ref())?;
+    let commit0 = serde_json::json!({
+        "commitInfo": {
+            "timestamp": i64::MAX,
+            "inCommitTimestamp": i64::MAX,
+            "operation": "WRITE"
+        }
+    })
+    .to_string()
+        + "\n"
+        + &serde_json::json!({
+            "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [],
+                "writerFeatures": ["inCommitTimestamp"]
+            }
+        })
+        .to_string()
+        + "\n"
+        + &serde_json::json!({
+            "metaData": {
+                "id": "specular-ict-max",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema_json,
+                "partitionColumns": [],
+                "configuration": {"delta.enableInCommitTimestamps": "true"}
+            }
+        })
+        .to_string()
+        + "\n";
+    std::fs::write(log_dir.join("00000000000000000000.json"), commit0)?;
+    let tmp_test_dir_url = Url::from_file_path(&tmp_dir).unwrap();
+    let (store, engine, _) = engine_store_setup("specular_ict_max", Some(&tmp_test_dir_url));
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    assert_eq!(
+        snapshot.reader().get_in_commit_timestamp(&engine)?,
+        Some(i64::MAX)
+    );
+
+    // WHEN: a real Parquet append requires the next monotonic timestamp.
+    let mut txn = load_and_begin_transaction_with(
+        table_url.clone(),
+        &engine,
+        delta_kernel::transaction::UpdateTableOperation::Write,
+        "specular ICT max",
+        true,
+        |builder| builder,
+    )?;
+    generate_and_add_data_file(&mut txn, &engine, schema, vec![7]).await?;
+    let result = txn.commit(&engine, &FileSystemCommitter);
+    let persisted_ict = get_ict_at_version(store, &table_url, 1).await.ok();
+    println!("commit result: {result:?}; persisted ICT: {persisted_ict:?}");
+
+    // THEN: exhaustion returns an error before publication; no wrapped timestamp is persisted.
+    assert!(
+        result.is_err(),
+        "an ICT range-exhausted commit was published: {result:?}"
+    );
+    assert_eq!(persisted_ict, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();

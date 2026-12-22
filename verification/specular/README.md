@@ -62,6 +62,43 @@ cargo test -p delta-kernel-unity-catalog --all-features publish_requires_a_prede
 `publish-retry-prefix.cfg` passes 8 states; `publish-retry-prefix-unchecked.cfg` reproduces the
 missing-predecessor counterexample and must exit 12.
 
+## Add-column identity reuse
+
+`AddColumnIdentityReuse.tla` models a column dropped through `with_schema`, followed by an
+`add_column` call that either receives a fresh identity or preserves the dropped column's
+identity. The checked contract is that the logically new column is absent from files written
+before it existed. `add-column-identity-fresh.cfg` passes. `add-column-identity-reuse.cfg`
+violates `NewColumnAbsentFromOldFiles` and must exit 12.
+
+The Rust reproduction uses a real column-mapped write, a documented `with_schema` drop, an
+incremental `add_column`, and fresh scans. Name-mode full-identity reuse, ID-mode full-identity
+reuse, and ID-mode dropped-ID-only reuse all return the dropped value; a fresh-identity control
+passes. Filed as [issue 4686](https://github.com/delta-io/delta-kernel-rs/issues/4686).
+
+```bash
+cargo test --locked --offline -p delta_kernel --test integration --all-features \
+  specular_add_column_rejects_dropped_identity_reuse -- --ignored --nocapture
+```
+
+## In-commit timestamp boundary
+
+A protocol-valid previous commit can carry `inCommitTimestamp=i64::MAX`. The next commit computes
+`prev_ict + 1` without checked arithmetic. Checked arithmetic panics. With wrapping arithmetic,
+the wrapped candidate loses `max` to the wall time, so the commit publishes a lower ICT and
+breaks monotonic metadata.
+
+```bash
+cargo test --locked --offline -p delta_kernel --test integration --all-features \
+  specular_ict_max_rejects_next_commit -- --ignored --nocapture
+cargo test --config profile.test.package.delta_kernel.overflow-checks=false \
+  --locked --offline -p delta_kernel --test integration --all-features \
+  specular_ict_max_rejects_next_commit -- --ignored --nocapture
+```
+
+Both runs currently fail as reproductions. Filed as
+[issue 4688](https://github.com/delta-io/delta-kernel-rs/issues/4688); exact logs and outcomes
+are in [`ict-max-results.json`](ict-max-results.json).
+
 ## Concurrent publication and cleanup
 
 `ConcurrentPublish.tla` separates the two prefix HEADs, the source GET, the destination HEAD,
@@ -98,8 +135,11 @@ cp verification/specular/*.{tla,cfg} "$out/"
   cd "$out" || exit 1
   for cfg in *.cfg; do
     case "$cfg" in
+      add-column-identity*) spec=AddColumnIdentityReuse.tla ;;
       concurrent-publish*) spec=ConcurrentPublish.tla ;;
+      incremental-metadata-cache*) spec=IncrementalMetadataCache.tla ;;
       replay-cover*) spec=ReplayCover.tla ;;
+      row-id-reservation*) spec=RowIdReservation.tla ;;
       cdf-dv-batches*) spec=CdfDvBatches.tla ;;
       *) spec=PublishRetry.tla ;;
     esac
